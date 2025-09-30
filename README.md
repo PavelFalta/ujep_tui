@@ -5,6 +5,7 @@
 ## Terminal based color palette
 
 <img width="1867" height="1108" alt="image" src="https://github.com/user-attachments/assets/738b5ac7-1409-45a2-a87c-642218673e63" />
+<img width="1848" height="1076" alt="image" src="https://github.com/user-attachments/assets/6bd7a44f-a421-4f5b-b401-8f6893292df4" />
 
 
 ## Overview 
