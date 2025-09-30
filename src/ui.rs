@@ -1,5 +1,5 @@
 use std::{cmp, io};
-use chrono::{Local, NaiveDateTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, Datelike, Duration, Weekday, Timelike};
 use crossterm::event::{self, Event, KeyCode};
 use ratatui::{
     backend::Backend,
@@ -251,10 +251,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
             }
 
             
-            let table_area = main_chunks[1];
-            let visible_count_table = cmp::max((table_area.height as usize).saturating_sub(3), 1);
-            let end = cmp::min(app.scroll_offset + visible_count_table, final_displayed.len());
-
+            // Compute next_index once for use in row styling and details
             let next_course = final_displayed
                 .iter()
                 .filter(|course| {
@@ -268,6 +265,13 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
 
             let next_index = next_course
                 .and_then(|nc| final_displayed.iter().position(|c| c.id == nc.id));
+
+            let table_area = main_chunks[1];
+            if app.visual_mode {
+                draw_week_grid(f, table_area, app);
+            } else {
+            let visible_count_table = cmp::max((table_area.height as usize).saturating_sub(3), 1);
+            let end = cmp::min(app.scroll_offset + visible_count_table, final_displayed.len());
 
             let visible_slice = if !final_displayed.is_empty() {
                 &final_displayed[app.scroll_offset..end]
@@ -318,6 +322,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                     Constraint::Length(8),
                 ]);
             f.render_widget(table, table_area);
+            }
 
             
             let last_update_text = if let Some(last_update) = app.last_update {
@@ -349,11 +354,13 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                 width: help_label.len() as u16 + 2,
                 height: 3,
             };
+            if !app.visual_mode {
             let help_paragraph = Paragraph::new(help_label)
                 .block(Block::default().borders(Borders::ALL))
                 .alignment(Alignment::Center);
             f.render_widget(Clear, help_area);
             f.render_widget(help_paragraph, help_area);
+            }
 
             let ignored_count_label = format!("[i]gnored: {}", app.ignored_ids.len());
             let ignored_count_area = Rect {
@@ -414,7 +421,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
             });
 
             
-            if app.search_mode {
+            if app.search_mode && !app.visual_mode {
                 let search_text = format!("/{}", app.search_query.as_deref().unwrap_or(""));
                 let search_block = Block::default().borders(Borders::ALL).title("Search");
                 let search_paragraph = Paragraph::new(search_text)
@@ -506,6 +513,55 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                     height: 9,
                 };
                 f.render_widget(time_paragraph, centered_area);
+
+                // Minimal status line below the clock: Ongoing/Next (reuse same logic as status bar)
+                let mut status_line = String::new();
+                if let Some(course) = displayed.iter().find(|&&c| is_course_ongoing(c, now)) {
+                    if let Some((_, end)) = parse_course_datetime(*course) {
+                        let diff = end - now;
+                        status_line = format!(
+                            "Ongoing: {}, {}h {}m {}s left",
+                            course.name.as_deref().unwrap_or("N/A"),
+                            diff.num_hours(),
+                            diff.num_minutes() % 60,
+                            diff.num_seconds() % 60
+                        );
+                    } else {
+                        status_line = format!("Ongoing: {}", course.name.as_deref().unwrap_or("N/A"));
+                    }
+                } else {
+                    let next_course = displayed
+                        .iter()
+                        .filter(|c| {
+                            if let Some((start, _)) = parse_course_datetime(c) { start > now } else { false }
+                        })
+                        .min_by_key(|c| parse_course_datetime(c).unwrap().0);
+                    if let Some(course) = next_course {
+                        if let Some((start, _)) = parse_course_datetime(course) {
+                            let diff = start - now;
+                            status_line = format!(
+                                "Next class: {} in {}h {}m {}s",
+                                course.name.as_deref().unwrap_or("N/A"),
+                                diff.num_hours(),
+                                diff.num_minutes() % 60,
+                                diff.num_seconds() % 60
+                            );
+                        }
+                    }
+                }
+
+                if !status_line.is_empty() {
+                    let status_area = Rect {
+                        x: 0,
+                        y: (centered_area.y + centered_area.height).min(size.height.saturating_sub(2)),
+                        width: size.width,
+                        height: 2,
+                    };
+                    let status_para = Paragraph::new(status_line)
+                        .alignment(Alignment::Center)
+                        .style(Style::default().fg(Color::White));
+                    f.render_widget(status_para, status_area);
+                }
             }
 
             
@@ -523,13 +579,15 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
             }
 
             
-            if app.show_help {
+			if app.show_help && !app.visual_mode {
                 let help_text = r#"[Home/End]: Jump to first/last item
 [Up/Down][j/k]: Move selection
+[Left/Right][h/l]: Prev/Next
 [Enter][l]: Show details
 [s]: Sync the timetable
 [i]: Toggle ignore menu
-[Backspace][h]: Go back
+[Backspace][q]: Go back
+[v]: Toggle visual mode
 [/]: Start search
 [t]: Toggle clock
 [h]: Toggle help
@@ -539,7 +597,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                     x: (size.width / 2).saturating_sub(25),
                     y: (size.height.saturating_sub(15)) / 2,
                     width: 50,
-                    height: 15,
+                    height: 18,
                 };
 
                 let overlay_area = center_rect(80, 80, s);
@@ -575,35 +633,31 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
         if event::poll(std::time::Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
                 
-                if app.show_help {
+				if app.show_help && !app.visual_mode {
                     match key.code {
                         KeyCode::Backspace | KeyCode::Char('h') => {
                             app.show_help = false;
                         }
-                        KeyCode::Char('q') => {
-                            break;
-                        }
+						KeyCode::Char('q') => { app.show_help = false; }
                         _ => {}
                     }
                     continue;
                 }
 
                 
-                if app.show_clock {
+				if app.show_clock {
                     match key.code {
                         KeyCode::Char('t') | KeyCode::Backspace | KeyCode::Char('h') => {
                             app.show_clock = false;
                         }
-                        KeyCode::Char('q') => {
-                            break;
-                        }
+						KeyCode::Char('q') => { app.show_clock = false; }
                         _ => {}
                     }
                     continue;
                 }
 
                 
-                if app.show_details {
+				if app.show_details {
                     match key.code {
                         KeyCode::Enter | KeyCode::Backspace | KeyCode::Char('h') => {
                             app.show_details = false;
@@ -616,14 +670,14 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                         KeyCode::Down | KeyCode::Char('j') => {
                             app.details_scroll_index += 1;
                         }
-                        KeyCode::Char('q') => break,
+						KeyCode::Char('q') => { app.show_details = false; }
                         _ => {}
                     }
                     continue;
                 }
 
                 
-                if app.search_mode {
+				if app.search_mode {
                     match key.code {
                         KeyCode::Backspace => {
                             if let Some(ref mut query) = app.search_query {
@@ -634,6 +688,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                                 }
                             }
                         }
+						KeyCode::Char('q') => { app.search_mode = false; app.search_query = None; }
                         KeyCode::Esc => {
                             app.search_mode = false;
                             app.search_query = None;
@@ -653,7 +708,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                 }
 
                 
-                if app.ignore_overlay_active {
+				if app.ignore_overlay_active {
                     match key.code {
                         KeyCode::Backspace | KeyCode::Char('i') | KeyCode::Char('h') => {
                             app.ignore_overlay_active = false;
@@ -690,22 +745,47 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                         KeyCode::Char('c') => {
                             app.ignored_ids.clear();
                         }
-                        KeyCode::Char('q') => break,
+						KeyCode::Char('q') => { app.ignore_overlay_active = false; }
                         _ => {}
                     }
                     continue;
                 }
 
                 
-                match key.code {
-                    KeyCode::Char('q') => break,
+				match key.code {
+					KeyCode::Char('q') => {
+						if app.visual_mode { app.visual_mode = false; continue; }
+						if app.show_help { app.show_help = false; continue; }
+						if app.show_clock { app.show_clock = false; continue; }
+						if app.show_details { app.show_details = false; continue; }
+						if app.ignore_overlay_active { app.ignore_overlay_active = false; continue; }
+						if app.search_mode { app.search_mode = false; app.search_query = None; continue; }
+						break
+					},
                     // throw a special key to the event loop to force a refresh
                     KeyCode::Char('s') => {
                         return Err(io::Error::new(io::ErrorKind::Interrupted, "forced refresh"));
                     }
+                    KeyCode::Char('v') => {
+                        app.visual_mode = !app.visual_mode;
+                    }
+                    KeyCode::Left => {
+                        if app.visual_mode { app.week_offset -= 1; }
+                    }
+                    KeyCode::Right => {
+                        if app.visual_mode { app.week_offset += 1; }
+                    }
+                    KeyCode::Char('h') => {
+                        if app.visual_mode 
+                        { app.week_offset -= 1; }
+                        else { app.show_help = true; }
+                    }
+                    KeyCode::Char('l') => {
+                        if app.visual_mode { app.week_offset += 1; }
+                    }
                     KeyCode::Enter | KeyCode::Char('l') => {
                         
-                        if app.selected.is_none() {
+                        if app.selected.is_none() && !app.visual_mode {
                             app.selected = Some(app.scroll_offset);
                         }
                         app.show_details = true;
@@ -713,16 +793,15 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                     KeyCode::Char('t') => {
                         app.show_clock = !app.show_clock;
                     }
-                    KeyCode::Char('h') => {
-                        app.show_help = true;
-                    }
                     KeyCode::Char('i') => {
                         app.ignore_overlay_active = !app.ignore_overlay_active;
                     }
                     KeyCode::Char('/') => {
-                        app.search_mode = true;
-                        if app.search_query.is_none() {
-                            app.search_query = Some(String::new());
+                        if !app.visual_mode {
+                            app.search_mode = true;
+                            if app.search_query.is_none() {
+                                app.search_query = Some(String::new());
+                            }
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
@@ -818,14 +897,14 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                             }
                         }
                     }
-                    KeyCode::Backspace => {
-                        
-                        if app.selected.is_none() {
-                            app.scroll_offset = 0;
-                        } else {
-                            app.selected = None;
-                        }
-                    }
+					KeyCode::Backspace => {
+						if app.visual_mode { app.visual_mode = false; continue; }
+						if app.selected.is_none() {
+							app.scroll_offset = 0;
+						} else {
+							app.selected = None;
+						}
+					}
                     _ => {}
                 }
             }
@@ -1141,6 +1220,203 @@ fn center_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         .split(middle);
     popup_layout[1]
 }
+
+fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut App) {
+    // Determine start of week (Monday) based on current date plus offset
+    let today = Local::now().naive_local().date();
+    let weekday = today.weekday();
+    let monday_offset = match weekday {
+        Weekday::Mon => 0,
+        Weekday::Tue => -1,
+        Weekday::Wed => -2,
+        Weekday::Thu => -3,
+        Weekday::Fri => -4,
+        Weekday::Sat => -5,
+        Weekday::Sun => -6,
+    };
+    let week_start = today + Duration::days((monday_offset as i64) + (app.week_offset as i64) * 7);
+
+    // Collect days in the displayed week
+    let mut days: Vec<NaiveDate> = Vec::with_capacity(7);
+    for i in 0..7 { days.push(week_start + Duration::days(i)); }
+
+    // Group courses by weekday and find global time range
+    let mut per_day: Vec<Vec<&CourseAction>> = vec![Vec::new(); 7];
+    let mut min_minutes: i32 = 24 * 60; // minutes since midnight
+    let mut max_minutes: i32 = 0;
+    for &course in &app.courses {
+        if let Some(id) = course.id { if app.ignored_ids.contains(&id) { continue; } }
+        if let Some((start_dt, end_dt)) = parse_course_datetime(course) {
+            let d = start_dt.date();
+            if d >= days[0] && d <= days[6] {
+                let idx = (d - days[0]).num_days() as usize;
+                per_day[idx].push(course);
+                let start_m = start_dt.time().num_seconds_from_midnight() as i32 / 60;
+                let end_m = end_dt.time().num_seconds_from_midnight() as i32 / 60;
+                if start_m < min_minutes { min_minutes = start_m; }
+                if end_m > max_minutes { max_minutes = end_m; }
+            }
+        }
+    }
+    if min_minutes >= max_minutes {
+        min_minutes = 8 * 60;
+        max_minutes = 18 * 60;
+    }
+    // Clamp the visible range to reasonable bounds
+    min_minutes = min_minutes.min(9 * 60).max(6 * 60);
+    max_minutes = max_minutes.max(15 * 60).min(22 * 60);
+    let total_minutes = (max_minutes - min_minutes).max(60) as u16;
+
+    // Optional top header for hours
+    let v_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(0)].as_ref())
+        .split(area);
+    let header_area = v_layout[0];
+    let grid_area = v_layout[1];
+    let label_width: u16 = 12;
+
+    // Header split aligns with label column; show navigation hint instead of hours
+    let header_split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(label_width), Constraint::Min(0)].as_ref())
+        .split(header_area);
+    let _header_label_spacer = header_split[0];
+    let header_right = header_split[1];
+    let header_inner = header_right;
+    if header_inner.width > 0 && header_inner.height > 0 {
+        let iso_week = week_start.iso_week().week();
+        let week_parity = if iso_week % 2 == 0 { "even" } else { "odd" };
+        let header_text = format!("Week {} ({})\n←  h/l  →", iso_week, week_parity);
+        let mut style = Style::default();
+        if app.week_offset == 0 { style = style.fg(Color::Yellow).add_modifier(Modifier::BOLD); }
+        let header_para = Paragraph::new(header_text)
+            .alignment(Alignment::Center)
+            .style(style);
+        f.render_widget(header_para, header_inner);
+    }
+
+    // Split into 7 day rows
+    let mut day_constraints = Vec::with_capacity(7);
+    for _ in 0..6 { day_constraints.push(Constraint::Percentage(100/7)); }
+    day_constraints.push(Constraint::Percentage(100 - (100/7)*6));
+    let day_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(&day_constraints[..])
+        .split(grid_area);
+
+    let now_time = Local::now().naive_local();
+    let show_now_line = app.week_offset == 0; // show only for current week
+    // Draw each day row with time track and class blocks
+    for (i, row) in day_rows.iter().enumerate() {
+        let day_date = days[i];
+        let left_right = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(label_width), Constraint::Min(0)].as_ref())
+            .split(*row);
+        let label_area = left_right[0];
+        let track_area = left_right[1];
+
+        // Day label
+        let title = format!("{} {:02}.{:02}.", weekday_label(day_date.weekday()), day_date.day(), day_date.month());
+        let label_para = Paragraph::new(title)
+            .block(Block::default().borders(Borders::ALL).title("Day"))
+            .alignment(Alignment::Center);
+        f.render_widget(label_para, label_area);
+
+        // Track background
+        let track_block = Block::default().borders(Borders::ALL).title("Schedule");
+        f.render_widget(track_block, track_area);
+
+        let track_inner = Rect { x: track_area.x + 1, y: track_area.y + 1, width: track_area.width.saturating_sub(2), height: track_area.height.saturating_sub(2) };
+        if track_inner.width == 0 || track_inner.height == 0 { continue; }
+
+        // Draw course blocks
+        for course in &per_day[i] {
+            let (start_dt, end_dt) = match parse_course_datetime(course) { Some(v) => v, None => continue };
+            let start_m = start_dt.time().num_seconds_from_midnight() as i32 / 60;
+            let end_m = end_dt.time().num_seconds_from_midnight() as i32 / 60;
+            // Map to x coordinates
+            let start_offset = (start_m - min_minutes).max(0) as u16;
+            let end_offset = (end_m - min_minutes).max(0) as u16;
+            let x_start = track_inner.x.saturating_add((start_offset as u32 * track_inner.width as u32 / total_minutes as u32) as u16);
+            let x_end = track_inner.x.saturating_add((end_offset as u32 * track_inner.width as u32 / total_minutes as u32) as u16);
+            let mut width = x_end.saturating_sub(x_start).max(1);
+            if x_start + width > track_inner.x + track_inner.width { width = (track_inner.x + track_inner.width).saturating_sub(x_start); }
+            let class_rect = Rect { x: x_start, y: track_inner.y, width, height: track_inner.height };
+            let title = if let Some(abbr) = course.abbr.as_deref() { if !abbr.is_empty() { abbr.to_string() } else { course.name.as_deref().unwrap_or("N/A").to_string() } } else { course.name.as_deref().unwrap_or("N/A").to_string() };
+            let label = format!("{} {}-{}", title, start_dt.format("%H:%M"), end_dt.format("%H:%M"));
+            let ongoing = is_course_ongoing(course, now_time);
+            let mut block = Block::default()
+                .borders(Borders::ALL)
+                .title(label)
+                .title_alignment(Alignment::Center)
+                .border_style(Style::default().fg(if ongoing { Color::Red } else { Color::White }))
+                .style(Style::default());
+            f.render_widget(block, class_rect);
+
+            // Inner content areas inside the bordered block
+            let inner = Rect { x: class_rect.x + 1, y: class_rect.y + 1, width: class_rect.width.saturating_sub(2), height: class_rect.height.saturating_sub(2) };
+            if inner.width == 0 || inner.height == 0 { continue; }
+            let header_height: u16 = if inner.height >= 4 { 4 } else { inner.height };
+            let body_height: u16 = inner.height.saturating_sub(header_height);
+            let header_rect = Rect { x: inner.x, y: inner.y, width: inner.width, height: header_height };
+            let body_rect = Rect { x: inner.x, y: inner.y + header_height, width: inner.width, height: body_height };
+
+            // Header: centered room/place, then type/teacher (avoid duplicating abbr/time which is in block title)
+            let mut header_lines: Vec<String> = Vec::new();
+            let mut line1: Vec<String> = Vec::new();
+            if let Some(place) = course.place.as_deref() { if !place.is_empty() { line1.push(place.to_string()); } }
+            if let Some(room) = course.room.as_deref() { if !room.is_empty() { line1.push(format!("room {}", room)); } }
+            if !line1.is_empty() { header_lines.push(line1.join(" | ")); }
+            let mut line2: Vec<String> = Vec::new();
+            if let Some(t) = course.class_type.as_deref() { if !t.is_empty() { line2.push(t.to_string()); } }
+            if !line2.is_empty() { header_lines.push(line2.join(" | ")); }
+            let header_text = header_lines.join("\n");
+            let header_para = Paragraph::new(header_text).alignment(Alignment::Center).wrap(Wrap { trim: true });
+            f.render_widget(header_para, header_rect);
+
+            // Body: remove extra left-aligned details per request
+            if body_rect.height > 0 {
+                // no-op
+            }
+        }
+    }
+
+    // Draw a single current-time vertical line across all day rows (not repeated per row)
+    // Render this BEFORE overlays so it's under widgets like help/time/ignored indicators
+    if show_now_line {
+        let now_m = now_time.time().num_seconds_from_midnight() as i32 / 60;
+        if now_m >= min_minutes && now_m <= max_minutes {
+            let track_x = grid_area.x + label_width + 1; // align with track_inner.x
+            let track_w = grid_area.width.saturating_sub(label_width + 2); // align with track_inner.width
+            if track_w > 0 {
+                let offset = (now_m - min_minutes) as u16;
+                let x_now = track_x.saturating_add((offset as u32 * track_w as u32 / total_minutes as u32) as u16);
+                let line_rect = Rect { x: x_now, y: grid_area.y, width: 1, height: grid_area.height };
+                let mut line_str = String::new();
+                for _ in 0..line_rect.height { line_str.push('│'); line_str.push('\n'); }
+                if !line_str.is_empty() { line_str.pop(); }
+                let line_para = Paragraph::new(line_str)
+                    .style(Style::default().fg(Color::Red))
+                    .alignment(Alignment::Left);
+                f.render_widget(line_para, line_rect);
+            }
+        }
+    }
+}
+
+fn weekday_label(wd: Weekday) -> &'static str {
+    match wd {
+        Weekday::Mon => "Mon",
+        Weekday::Tue => "Tue",
+        Weekday::Wed => "Wed",
+        Weekday::Thu => "Thu",
+        Weekday::Fri => "Fri",
+        Weekday::Sat => "Sat",
+        Weekday::Sun => "Sun",
+    }
+}
 fn draw_course_details<B: Backend>(
     f: &mut ratatui::Frame<B>,
     size: Rect,
@@ -1190,22 +1466,22 @@ fn draw_course_details<B: Backend>(
         "vyukaZS"
     ];
 
-    let details_text = if let Ok(details) = fs::read_to_string(&path) {
+    let entries: Vec<String> = if let Ok(details) = fs::read_to_string(&path) {
         let details_json: serde_json::Value = serde_json::from_str(&details).unwrap_or_default();
-        let mut formatted_details = String::new();
+        let mut items: Vec<String> = Vec::new();
         if let Some(obj) = details_json.as_object() {
             for (key, value) in obj {
                 if allowed_keys.contains(&key.as_str()) {
-                    // the value can have \r \n \t, so we need to format it obey the original format
                     let value = value.as_str().unwrap_or("N/A");
                     let value = value.replace("\r", "").replace("\t", "");
-                    formatted_details.push_str(&format!("{}: {}\n", key, value));
+                    // one logical entry may span multiple lines, but scrolling should advance by entry
+                    items.push(format!("{}:\n{}", key, value));
                 }
             }
         }
-        formatted_details
+        items
     } else {
-        format!(
+        let fallback = format!(
             "ID: {}\nName: {}\nDepartment: {}\nAbbreviation: {}\nYear: {}\nSemester: {}\nDate: {}\nTime: {} - {}\nPlace: {}\nRoom: {}\nType: {}\nDay: {}\nWeek Type: {}\nWeek From: {}\nWeek To: {}\nNote: {}\nContact: {}\nStatus: {}\nTeaching Teacher Stag ID: {}",
             course.id.map_or("N/A".to_string(), |v| v.to_string()),
             course.name.as_deref().unwrap_or("N/A"),
@@ -1227,40 +1503,70 @@ fn draw_course_details<B: Backend>(
             course.contact.as_deref().unwrap_or("N/A"),
             course.statut.as_deref().unwrap_or("N/A"),
             course.teachingTeacherStagId.map_or("N/A".to_string(), |v| v.to_string()),
-        )
+        );
+        fallback.lines().map(|s| s.to_string()).collect()
     };
 
     f.render_widget(Clear, size);
 
-    // Split details_text into lines
-    let lines: Vec<&str> = details_text.lines().collect();
-    let total = lines.len();
-    if app.details_scroll_index > total.saturating_sub(1) {
-        app.details_scroll_index = total.saturating_sub(1);
+    // Build per-entry display with scrolling by entry
+    let total_entries = entries.len();
+    if app.details_scroll_index > total_entries.saturating_sub(1) {
+        app.details_scroll_index = total_entries.saturating_sub(1);
     }
 
-    // Determine how many lines fit
-    let lines_available = size.height.saturating_sub(4) as usize; 
+    let lines_available = size.height.saturating_sub(4) as usize;
     let half_lines = lines_available / 2;
-    let scroll = if app.details_scroll_index >= half_lines && total > lines_available {
-        cmp::min(app.details_scroll_index - half_lines, total.saturating_sub(lines_available))
-    } else {
-        0
-    };
-    let end = cmp::min(scroll + lines_available, total);
 
-    // Build displayed lines with ">" indicator
-    let mut displayed_lines = Vec::new();
-    for (i, &line) in lines.iter().enumerate().skip(scroll).take(end - scroll) {
-        let prefix = if i == app.details_scroll_index { ">" } else { " " };
-        displayed_lines.push(format!("{} {}", prefix, line));
+    // compute how many lines each entry occupies (pre-wrap, based on embedded newlines)
+    let entry_line_counts: Vec<usize> = entries.iter().map(|e| e.lines().count()).collect();
+
+    // choose a start entry so that selected entry is roughly centered
+    let mut start_entry = 0usize;
+    let mut acc = 0usize;
+    for i in (0..=app.details_scroll_index).rev() {
+        let c = entry_line_counts.get(i).copied().unwrap_or(1).max(1);
+        if acc + c <= half_lines { start_entry = i; acc += c; } else { break; }
     }
 
-    let final_text = displayed_lines.join("\n");
+    // accumulate entries until we fill available lines
+    let mut used = 0usize;
+    let mut displayed_spans: Vec<Spans> = Vec::new();
+    let mut i = start_entry;
+    while i < total_entries && used < lines_available {
+        let entry = &entries[i];
+        let is_selected_entry = i == app.details_scroll_index;
+        for (j, line) in entry.lines().enumerate() {
+            if used >= lines_available { break; }
+            if j == 0 {
+                let prefix = if is_selected_entry { ">" } else { " " };
+                displayed_spans.push(Spans::from(vec![
+                    Span::raw(prefix),
+                    Span::raw(" "),
+                    Span::raw(line.to_string()),
+                ]));
+            } else {
+                let value_span = if is_selected_entry {
+                    Span::styled(line.to_string(), Style::default().fg(Color::Yellow))
+                } else {
+                    Span::raw(line.to_string())
+                };
+                displayed_spans.push(Spans::from(vec![
+                    Span::raw("    "), // extra indent for values
+                    value_span,
+                ]));
+            }
+            used += 1;
+        }
+        i += 1;
+    }
+
     let details_block = Block::default().borders(Borders::ALL).title("Details");
-    let details_paragraph = Paragraph::new(final_text)
+    let details_text = Text::from(displayed_spans);
+    let details_paragraph = Paragraph::new(details_text)
         .block(details_block)
-        .alignment(Alignment::Left);
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: false });
     f.render_widget(details_paragraph, size);
 
     let label_text = if is_course_ongoing(course, now) {
@@ -1281,6 +1587,7 @@ fn draw_course_details<B: Backend>(
         let label_paragraph = Paragraph::new(label_text)
             .block(label_block)
             .alignment(Alignment::Center);
+        f.render_widget(Clear, label_area);
         f.render_widget(label_paragraph, label_area);
     }
 }

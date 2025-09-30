@@ -31,7 +31,9 @@ pub struct App<'a> {
 
     pub show_clock: bool,
     pub last_update: Option<NaiveDateTime>,
-    pub offline_mode: bool
+    pub offline_mode: bool,
+    pub visual_mode: bool,
+    pub week_offset: i32
 }
 
 impl<'a> App<'a> {
@@ -67,7 +69,9 @@ impl<'a> App<'a> {
             search_query: None,
             show_clock: false,
             last_update: None,
-            offline_mode: false
+            offline_mode: false,
+            visual_mode: false,
+            week_offset: 0
         }
     }
 

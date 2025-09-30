@@ -99,6 +99,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Check if error is a network error
             if e.to_string().contains("offline mode") {
                 offline_fallback()?;
+                // Ensure we leave the login UI state before starting the app UI
+                disable_raw_mode()?;
+                execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+                terminal.show_cursor()?;
                 false
             } 
             else if e.to_string().contains("failed to lookup address") || 

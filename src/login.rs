@@ -354,7 +354,12 @@ fn prompt_for_credentials() -> Result<(String, String), Box<dyn std::error::Erro
                 },
                 InputMode::OfflineMode => match key.code {
                     KeyCode::Enter => {
-                        
+                        // Clear the login UI before switching to offline mode
+                        let mut out = io::stdout();
+                        crossterm::execute!(
+                            out,
+                            crossterm::terminal::Clear(crossterm::terminal::ClearType::All)
+                        )?;
                         disable_raw_mode()?;
                         return Err("offline mode".into());
                     }

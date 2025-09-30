@@ -43,6 +43,7 @@ If you prefer to build the project yourself, follow these steps:
 Once installed, launch the application from your terminal. The interface allows you to:
 - Log in using your UJEP credentials.
 - Fetch and display your timetable data.
+- New visual mode
 - Navigate through upcoming classes.
 - View class details.
 - Ignore classes you can't be arsed to attend.
