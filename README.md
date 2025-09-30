@@ -2,6 +2,11 @@
 
 ![image](https://github.com/user-attachments/assets/c46b014d-7074-4d22-b937-5a8036267a7c)
 
+## Terminal based color palette
+
+<img width="1867" height="1108" alt="image" src="https://github.com/user-attachments/assets/738b5ac7-1409-45a2-a87c-642218673e63" />
+
+
 ## Overview 
 - The tui is designed to fetch and display your timetable data from UJEP's API.
 - Login using your stag creds and watch it provide a rice-friendly interface to browse/filter classes.
