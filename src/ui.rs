@@ -225,6 +225,20 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
                     .split(size)
             };
 
+            // Visual mode minimum size guard
+            if app.visual_mode && size.height < 39 {
+                let warning_text = format!(
+                    "Terminal size too small for visual mode.\nMinimum required height is 38.\nCurrent size is {}x{}.\nPress [q] or Backspace to go back.",
+                    size.width, size.height
+                );
+                let warning_paragraph = Paragraph::new(warning_text)
+                    .block(Block::default().borders(Borders::ALL).title("Warning"))
+                    .alignment(Alignment::Center);
+                f.render_widget(Clear, size);
+                f.render_widget(warning_paragraph, size);
+                return
+            }
+
             
             let (status_text, gauge_data) = build_status_msg(&displayed, now);
             let status_paragraph = Paragraph::new(status_text)
@@ -1258,6 +1272,32 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
             }
         }
     }
+    // Compute lane (overlap) counts per day (greedy interval coloring)
+    let mut per_day_lane_counts: Vec<usize> = vec![0; 7];
+    for i in 0..7 {
+        let mut intervals: Vec<(i32, i32)> = Vec::new();
+        for &course in &per_day[i] {
+            if let Some((start_dt, end_dt)) = parse_course_datetime(course) {
+                let s = start_dt.time().num_seconds_from_midnight() as i32 / 60;
+                let e = end_dt.time().num_seconds_from_midnight() as i32 / 60;
+                intervals.push((s, e));
+            }
+        }
+        intervals.sort_by_key(|(s, _)| *s);
+        let mut lane_ends: Vec<i32> = Vec::new();
+        for (s, e) in intervals {
+            let mut placed = false;
+            for end_ref in &mut lane_ends {
+                if *end_ref <= s {
+                    *end_ref = e;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed { lane_ends.push(e); }
+        }
+        per_day_lane_counts[i] = lane_ends.len().max(1);
+    }
     if min_minutes >= max_minutes {
         min_minutes = 8 * 60;
         max_minutes = 18 * 60;
@@ -1276,14 +1316,8 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
     let grid_area = v_layout[1];
     let label_width: u16 = 12;
 
-    // Header split aligns with label column; show navigation hint instead of hours
-    let header_split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(label_width), Constraint::Min(0)].as_ref())
-        .split(header_area);
-    let _header_label_spacer = header_split[0];
-    let header_right = header_split[1];
-    let header_inner = header_right;
+    // Render centered header across the full width so it aligns with bottom Time widget
+    let header_inner = header_area;
     if header_inner.width > 0 && header_inner.height > 0 {
         let iso_week = week_start.iso_week().week();
         let week_parity = if iso_week % 2 == 0 { "even" } else { "odd" };
@@ -1296,10 +1330,32 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
         f.render_widget(header_para, header_inner);
     }
 
-    // Split into 7 day rows
-    let mut day_constraints = Vec::with_capacity(7);
-    for _ in 0..6 { day_constraints.push(Constraint::Percentage(100/7)); }
-    day_constraints.push(Constraint::Percentage(100 - (100/7)*6));
+    // Determine visible day indices: Mon-Fri always; Sat/Sun only if they have classes
+    let mut day_indices: Vec<usize> = (0..5).collect();
+    if !per_day[5].is_empty() { day_indices.push(5); }
+    if !per_day[6].is_empty() { day_indices.push(6); }
+
+    // Split into N day rows with proportional height based on overlap lanes
+    let n_days = day_indices.len().max(1) as u16;
+    let mut day_constraints: Vec<Constraint> = Vec::with_capacity(n_days as usize);
+    let total_weight: u32 = day_indices
+        .iter()
+        .map(|&idx| per_day_lane_counts[idx].max(1) as u32)
+        .sum::<u32>()
+        .max(1);
+    let mut acc_percent: u16 = 0;
+    for (j, &idx) in day_indices.iter().enumerate() {
+        let weight = per_day_lane_counts[idx].max(1) as u32;
+        if j == (n_days as usize - 1) {
+            // assign the remainder to the last to ensure total 100%
+            day_constraints.push(Constraint::Percentage(100u16.saturating_sub(acc_percent)));
+        } else {
+            let pct = ((weight * 100) / total_weight) as u16;
+            let pct = pct.max(1); // ensure visible
+            acc_percent = acc_percent.saturating_add(pct);
+            day_constraints.push(Constraint::Percentage(pct));
+        }
+    }
     let day_rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(&day_constraints[..])
@@ -1308,7 +1364,8 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
     let now_time = Local::now().naive_local();
     let show_now_line = app.week_offset == 0; // show only for current week
     // Draw each day row with time track and class blocks
-    for (i, row) in day_rows.iter().enumerate() {
+    for (row_idx, row) in day_rows.iter().enumerate() {
+        let i = day_indices[row_idx];
         let day_date = days[i];
         let left_right = Layout::default()
             .direction(Direction::Horizontal)
@@ -1319,20 +1376,34 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
 
         // Day label
         let title = format!("{} {:02}.{:02}.", weekday_label(day_date.weekday()), day_date.day(), day_date.month());
+        let mut label_block = Block::default().borders(Borders::ALL).title("Day");
+        if app.week_offset == 0 && day_date == today {
+            label_block = label_block.border_style(Style::default().fg(Color::Yellow));
+        }
         let label_para = Paragraph::new(title)
-            .block(Block::default().borders(Borders::ALL).title("Day"))
+            .block(label_block)
             .alignment(Alignment::Center);
         f.render_widget(label_para, label_area);
 
         // Track background
-        let track_block = Block::default().borders(Borders::ALL).title("Schedule");
+        let mut track_block = Block::default().borders(Borders::ALL).title("Schedule");
+        if app.week_offset == 0 && day_date == today { track_block = track_block.border_style(Style::default().fg(Color::Yellow)); }
         f.render_widget(track_block, track_area);
 
         let track_inner = Rect { x: track_area.x + 1, y: track_area.y + 1, width: track_area.width.saturating_sub(2), height: track_area.height.saturating_sub(2) };
         if track_inner.width == 0 || track_inner.height == 0 { continue; }
 
+        // Compute lane assignments for this day (greedy)
+        let mut lane_ends: Vec<i32> = Vec::new();
+        let mut day_courses_sorted = per_day[i].clone();
+        day_courses_sorted.sort_by_key(|c| parse_course_datetime(c).map(|(s, _)| s));
+
+        // Lane metrics
+        let lane_count = per_day_lane_counts[i].max(1) as u16;
+        let lane_height = (track_inner.height / lane_count).max(1);
+
         // Draw course blocks
-        for course in &per_day[i] {
+        for course in &day_courses_sorted {
             let (start_dt, end_dt) = match parse_course_datetime(course) { Some(v) => v, None => continue };
             let start_m = start_dt.time().num_seconds_from_midnight() as i32 / 60;
             let end_m = end_dt.time().num_seconds_from_midnight() as i32 / 60;
@@ -1343,15 +1414,31 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
             let x_end = track_inner.x.saturating_add((end_offset as u32 * track_inner.width as u32 / total_minutes as u32) as u16);
             let mut width = x_end.saturating_sub(x_start).max(1);
             if x_start + width > track_inner.x + track_inner.width { width = (track_inner.x + track_inner.width).saturating_sub(x_start); }
-            let class_rect = Rect { x: x_start, y: track_inner.y, width, height: track_inner.height };
+            // Assign lane index
+            let mut lane_idx: u16 = 0;
+            let mut placed = false;
+            for (li, end_ref) in lane_ends.iter_mut().enumerate() {
+                if *end_ref <= start_m {
+                    *end_ref = end_m;
+                    lane_idx = li as u16;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed { lane_ends.push(end_m); lane_idx = (lane_ends.len() as u16 - 1).min(lane_count.saturating_sub(1)); }
+
+            let y_start = track_inner.y.saturating_add(lane_idx.saturating_mul(lane_height));
+            let class_rect = Rect { x: x_start, y: y_start, width, height: lane_height.max(1) };
             let title = if let Some(abbr) = course.abbr.as_deref() { if !abbr.is_empty() { abbr.to_string() } else { course.name.as_deref().unwrap_or("N/A").to_string() } } else { course.name.as_deref().unwrap_or("N/A").to_string() };
             let label = format!("{} {}-{}", title, start_dt.format("%H:%M"), end_dt.format("%H:%M"));
             let ongoing = is_course_ongoing(course, now_time);
+            let ctype_color = class_type_color_short(course.class_type.as_deref());
+            let border_style = if ongoing { Style::default().fg(ctype_color).add_modifier(Modifier::BOLD) } else { Style::default().fg(ctype_color) };
             let mut block = Block::default()
                 .borders(Borders::ALL)
                 .title(label)
                 .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(if ongoing { Color::Red } else { Color::White }))
+                .border_style(border_style)
                 .style(Style::default());
             f.render_widget(block, class_rect);
 
@@ -1367,7 +1454,7 @@ fn draw_week_grid<B: Backend>(f: &mut ratatui::Frame<B>, area: Rect, app: &mut A
             let mut header_lines: Vec<String> = Vec::new();
             let mut line1: Vec<String> = Vec::new();
             if let Some(place) = course.place.as_deref() { if !place.is_empty() { line1.push(place.to_string()); } }
-            if let Some(room) = course.room.as_deref() { if !room.is_empty() { line1.push(format!("room {}", room)); } }
+            if let Some(room) = course.room.as_deref() { if !room.is_empty() { line1.push(format!("{}", room)); } }
             if !line1.is_empty() { header_lines.push(line1.join(" | ")); }
             let mut line2: Vec<String> = Vec::new();
             if let Some(t) = course.class_type.as_deref() { if !t.is_empty() { line2.push(t.to_string()); } }
@@ -1416,6 +1503,15 @@ fn weekday_label(wd: Weekday) -> &'static str {
         Weekday::Sat => "Sat",
         Weekday::Sun => "Sun",
     }
+}
+
+fn class_type_color_short(class_type: Option<&str>) -> Color {
+    let t = class_type.unwrap_or("").to_lowercase();
+    // Match startswith for common abbreviations used (Se, Cv, Pr)
+    if t.starts_with("se") { return Color::Cyan; } // Seminar
+    if t.starts_with("cv") { return Color::Green; } // Exercise
+    if t.starts_with("pr") { return Color::Magenta; } // Lecture/Practice
+    Color::White
 }
 fn draw_course_details<B: Backend>(
     f: &mut ratatui::Frame<B>,
