@@ -411,7 +411,7 @@ pub fn run_app<B: Backend>(terminal: &mut Terminal<B>, app: &mut App) -> io::Res
 
             
             let time_str = Local::now().format("%H:%M:%S").to_string();
-            let time_block = Block::default().borders(Borders::ALL).title("Time");
+            let time_block = Block::default().borders(Borders::ALL).title("[t]ime");
             let time_paragraph = Paragraph::new(time_str)
                 .block(time_block)
                 .alignment(Alignment::Center);
